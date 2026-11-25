@@ -1,0 +1,18 @@
+{
+  "network": {
+    "interface": "any",
+    "protocols": ["udp", "tcp", "http", "icmp"],
+    "http_ports": [],
+    "tcp_ports": [],
+    "udp_ports": []
+  },
+  "limits": {
+    "count": 100,
+    "size_mb": 10,
+    "window_seconds": 5
+  },
+  "ui": {
+    "refresh_ms": 400
+  },
+  "whitelist": []
+}
