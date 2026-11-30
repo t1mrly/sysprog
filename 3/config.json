@@ -1,0 +1,6 @@
+{
+  "monitoring": {"interval_seconds": 1},
+  "logging": {"directory": "logs", "max_size_mb": 10, "backup_count": 5, "compress_archives": true},
+  "report": {"directory": "reports", "max_period_seconds": 3600, "top_processes": 10},
+  "smtp": {"host": "smtp.gmail.com", "port": 587, "starttls": true, "timeout_seconds": 15}
+}
