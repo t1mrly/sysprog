@@ -3,7 +3,10 @@ import queue
 import threading
 import tkinter as tk
 from datetime import timedelta
-from tkinter import ttk
+from tkinter import ttk, messagebox
+
+import psutil
+from ..termination import terminate
 
 from .log_window import LogWindow
 
@@ -50,6 +53,9 @@ class MainWindow:
         self.table.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.table.pack(fill="both", expand=True)
+        self.terminating = False
+        self.closing = False
+        self.table.bind("<Button-3>", self.context_menu)
         self.query.trace_add("write", lambda *_: self.render())
         actions = ttk.Frame(root, padding=6)
         actions.pack(fill="x")
@@ -100,6 +106,55 @@ class MainWindow:
         self.table.yview_moveto(position)
         self.count.configure(text=f"{len(self.lookup)} / {len(self.rows)} processes")
 
+    def context_menu(self, event):
+        row = self.table.identify_row(event.y)
+        if not row:
+            return
+        proc = self.lookup[row]
+        self.table.selection_set(row)
+        if hasattr(self, "menu"):
+            self.menu.destroy()
+        menu = self.menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label="Terminate", command=lambda: self.confirm(proc),
+                         state="disabled" if self.terminating or proc.pid in (1, os.getpid()) else "normal")
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def confirm(self, proc):
+        if not self.terminating and messagebox.askyesno("Terminate",
+                f"Terminate {proc.command} (PID {proc.pid}, user {proc.user})?", parent=self.root):
+            self.terminating = True
+            self.signal_worker(proc, self.c.session)
+
+    def signal_worker(self, proc, session, force=False, cancelled=False):
+        def work():
+            def record(event, result):
+                try:
+                    self.c.logger.event(session, event, proc, {"result": result})
+                except OSError as exc:
+                    self.c.messages.put(("status", f"Audit log unavailable: {exc}"))
+            if not force and not cancelled:
+                record("PROCESS_TERMINATE_REQUESTED", "SIGTERM requested")
+            try:
+                if cancelled:
+                    raise ValueError("Force termination cancelled.")
+                terminate(proc, force)
+                result = f"PID {proc.pid} terminated."
+                record("PROCESS_TERMINATED", result)
+            except psutil.TimeoutExpired:
+                if not force:
+                    self.c.messages.put(("force", (proc, session)))
+                    return
+                result = "Process exit unconfirmed after SIGKILL."
+                record("PROCESS_TERMINATE_FAILED", result)
+            except (psutil.Error, OSError, ValueError) as exc:
+                result = f"{type(exc).__name__}: {exc}"
+                record("PROCESS_TERMINATE_FAILED", result)
+            self.c.messages.put(("termination", result))
+        threading.Thread(target=work, name="terminate-process").start()
+
     def open_log(self):
         if self.log and self.log.winfo_exists():
             self.log.lift()
@@ -139,7 +194,15 @@ class MainWindow:
                 if kind == "rows":
                     self.rows = value
                     self.render()
+                elif kind == "force":
+                    proc, session = value
+                    yes = not self.closing and messagebox.askyesno("Force termination",
+                        f"{proc.command} (PID {proc.pid}, user {proc.user}) still runs. Send SIGKILL?",
+                        parent=self.root)
+                    self.signal_worker(proc, session, force=yes, cancelled=not yes)
                 else:
+                    if kind == "termination":
+                        self.terminating = False
                     self.message = value
         except queue.Empty:
             pass
@@ -148,11 +211,12 @@ class MainWindow:
 
     def close(self):
         self.c.stop()
+        self.closing = True
         self.root.withdraw()
         self.await_close()
 
     def await_close(self):
-        if (self.c.running or self.c.sending or (self.stopper and self.stopper.is_alive())
+        if (self.terminating or self.c.running or self.c.sending or (self.stopper and self.stopper.is_alive())
                 or (self.log and self.log.worker and self.log.worker.is_alive())):
             self.root.after(100, self.await_close)
         else:

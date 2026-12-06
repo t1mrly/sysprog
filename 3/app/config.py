@@ -19,6 +19,7 @@ class AppConfig:
     host: str
     port: int
     timeout: float
+    duration_max_processes: int = 0
 
     @classmethod
     def load(cls, path):
@@ -51,6 +52,8 @@ class AppConfig:
                      value("report", "top_processes", (int,), lambda x: x > 0),
                      string("smtp", "host"),
                      value("smtp", "port", (int,), lambda x: 0 < x < 65536),
-                     positive("smtp", "timeout_seconds"))
+                     positive("smtp", "timeout_seconds"),
+                     value("report", "duration_max_processes", (int,), lambda x: x >= 0)
+                     if "duration_max_processes" in data["report"] else 0)
         load_dotenv(path.parent / ".env")
         return config

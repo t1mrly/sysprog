@@ -96,7 +96,15 @@ class ReportGenerator:
             ("cpu", {k: s/n for k, (s, n) in cpu.items()}, "Mean CPU (%)"),
             ("duration", duration, "Observed lifetime overlap (seconds)"),
         ]:
-            ranked = sorted(values, key=values.get, reverse=True)[:self.config.top][::-1]
+            limit = self.config.duration_max_processes if name == "duration" else self.config.top
+            ranked = sorted(values, key=values.get, reverse=True)[:limit or None]
+            if name == "duration" and len(ranked) > 80:
+                from .duration_image import write_duration
+                image = folder / "duration.png"
+                write_duration(image, ranked, values, names, unit)
+                images.append(image)
+                continue
+            ranked.reverse()
             fig = Figure(figsize=(8, max(3, len(ranked)*0.4+1.5)), layout="constrained")
             ax = fig.subplots()
             ax.barh(range(len(ranked)), [values[k] for k in ranked])

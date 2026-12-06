@@ -230,3 +230,103 @@ def test_mmsg_lengths():
     event = TraceParser(42).parse("12.1 sendmmsg(5, [{msg_hdr={}, msg_len=3}, "
                                   "{msg_hdr={}, msg_len=7}], 2, 0) = 2")
     assert event[2]["bytes"] == 10
+
+
+@pytest.mark.parametrize("setting", [None, 0, 3, -1, True])
+def test_duration_config(tmp_path, setting):
+    data = json.loads((ROOT / "config.json").read_text())
+    if setting is None:
+        del data["report"]["duration_max_processes"]
+    else:
+        data["report"]["duration_max_processes"] = setting
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(data))
+    if setting is True or setting == -1:
+        with pytest.raises(ValueError, match="duration_max_processes"):
+            AppConfig.load(path)
+    else:
+        assert AppConfig.load(path).duration_max_processes == (setting or 0)
+
+
+@pytest.mark.parametrize("case", ["ok", "missing", "denied", "reuse", "self", "init", "kill_error", "zombie"])
+def test_termination(case):
+    import os
+    from app.termination import terminate
+    row = replace(P, pid={"self": os.getpid(), "init": 1}.get(case, 42))
+    with patch("app.termination.psutil.Process") as factory:
+        target = factory.return_value
+        target.create_time.return_value = 2 if case == "reuse" else 1
+        if case == "missing":
+            factory.side_effect = psutil.NoSuchProcess(42)
+        if case == "zombie":
+            target.status.return_value = psutil.STATUS_ZOMBIE
+        if case == "denied":
+            target.terminate.side_effect = psutil.AccessDenied(42)
+        if case == "kill_error":
+            target.kill.side_effect = psutil.AccessDenied(42)
+        if case == "ok":
+            terminate(row)
+            target.terminate.assert_called_once()
+            target.wait.assert_called_once_with(timeout=3)
+        else:
+            with pytest.raises((ValueError, psutil.Error)):
+                terminate(row, force=case == "kill_error")
+            if case not in ("denied", "kill_error"):
+                target.terminate.assert_not_called()
+                target.kill.assert_not_called()
+
+
+def test_duration_images(cfg):
+    from PIL import Image
+    from matplotlib.axes import Axes
+    logger = EventLogger(cfg)
+    generator = ReportGenerator(replace(cfg, top=1), logger)
+    def render():
+        labels = []
+        original = Axes.set_yticks
+        def ticks(ax, positions, texts=None, **kw):
+            labels.extend(texts or [])
+            return original(ax, positions, texts, **kw)
+        with patch.object(Axes, "set_yticks", ticks):
+            _, files = generator.generate("s", 0, 100)
+        with Image.open(files[-1]) as image:
+            image.load()
+            return labels, image.height
+    empty, small = render()
+    assert not empty
+    for i in range(81):
+        logger.event("s", "PROCESS_START", replace(P, pid=100+i, process_create_time=i), stamp=i)
+    labels, tall = render()
+    assert labels == [f"demo ({100+i})" for i in range(81)]
+    assert tall > small
+    generator.config = replace(cfg, duration_max_processes=2)
+    assert render()[0] == ["demo (101)", "demo (100)"]
+
+
+def test_decline_force():
+    from app.gui.main_window import MainWindow
+    window = MainWindow.__new__(MainWindow)
+    window.c = MagicMock()
+    with patch("app.gui.main_window.terminate") as signal:
+        window.signal_worker(P, "s", cancelled=True)
+        for t in __import__("threading").enumerate():
+            if t.name == "terminate-process":
+                t.join(2)
+        signal.assert_not_called()
+        assert window.c.logger.event.call_args.args[1] == "PROCESS_TERMINATE_FAILED"
+
+
+def test_trace_cleanup_after_target_exit():
+    child = MagicMock()
+    child.stderr = io.StringIO("strace: Process 42 attached\n12.0 +++ killed by SIGTERM +++\n")
+    child.wait.return_value = 0
+    child.poll.return_value = 0
+    finished = MagicMock()
+    with patch("psutil.Process") as factory, patch("subprocess.Popen", return_value=child):
+        factory.return_value.create_time.return_value = P.process_create_time
+        tracer = SyscallTracer()
+        tracer.start(P, MagicMock(), finished)
+        tracer.thread.join(timeout=2)
+        assert not tracer.thread.is_alive()
+        assert tracer.child is None and child.stderr.closed
+        finished.assert_called_once_with(None, True)
